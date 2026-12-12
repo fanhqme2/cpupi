@@ -244,13 +244,20 @@ Nat wide_recover(std::array<std::unique_ptr<Buffer>, primes>& residues, size_t n
         // Every other worker can normalize straight into its final position.
         const size_t boundary = std::min(digits, (drop + stride - 1) / stride * stride);
         prefix.resize(boundary);
-        std::vector<std::array<uint32_t, 16>> tails((used - first + chunk - 1) / chunk);
+        const size_t chunks = (used - first + chunk - 1) / chunk;
+        const size_t tasks = std::min<size_t>(chunks, workers);
+        std::vector<std::array<uint32_t, 16>> tails(tasks);
         Nat out = overwrite_limbs(digits - drop + 16);
         // Workers write the body. The final overlap is added into this tail.
         std::fill_n(out.end() - 16, 16, 0);
         const ntt::Layout layout(n, prepared_columns);
-        blocks(tails.size(), workers, [&](size_t block) {
+        // Fold the previous block's overlap directly into the next
+        // unnormalized coefficients. Only worker boundaries need a
+        // second pass, even when a carry crosses the entire range.
+        auto process = [&](size_t block, std::array<uint32_t, 16>& tail) {
             alignas(64) int64_t sums[chunk * width + 16]{};
+            for (size_t k = 0; k < tail.size(); ++k)
+                sums[k] = tail[k];
             size_t start = first + block * chunk, count = std::min(chunk, used - start);
             for (size_t j = 0; j < count; j += 8) {
                 size_t logical = start + j,
@@ -350,7 +357,7 @@ Nat wide_recover(std::array<std::unique_ptr<Buffer>, primes>& residues, size_t n
                 }
                 for (size_t k = 0; k < 16; k += 8) {
                     auto digits = normalization.take<true>(_mm512_loadu_si512(sums + count * width + k));
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(tails[block].data() + k), digits);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(tail.data() + k), digits);
                 }
                 return;
             }
@@ -366,11 +373,18 @@ Nat wide_recover(std::array<std::unique_ptr<Buffer>, primes>& residues, size_t n
                 if (k < count * width)
                     dest[k] = word;
                 else
-                    tails[block][k - count * width] = word;
+                    tail[k - count * width] = word;
             }
+        };
+        auto boundary_chunk = [&](size_t i) { return chunks * i / tasks; };
+        blocks(tasks, workers, [&](size_t i) {
+            std::array<uint32_t, 16> tail{};
+            for (size_t block = boundary_chunk(i); block < boundary_chunk(i + 1); ++block)
+                process(block, tail);
+            tails[i] = tail;
         });
-        for (size_t i = 0; i < tails.size(); ++i) {
-            size_t k = width * std::min((i + 1) * chunk, used - first);
+        for (size_t i = 0; i < tasks; ++i) {
+            size_t k = width * std::min(boundary_chunk(i + 1) * chunk, used - first);
             unsigned carry = 0;
             for (size_t j = 0; j < 16 || carry; ++j) {
                 const size_t index = k + j;
@@ -522,7 +536,10 @@ Nat wide_product_pass(const Nat& a, const Nat& b, int threads, size_t* requested
     // Prepare the columns together and split the row transforms across fields.
     // The six-field plan has a separate packed-buffer layout.
     const bool early_tiles = width != 5 && threads >= 8 && n >= (1u << 16) && !layout.tiled;
-    const bool tiled = n <= (U(1) << 32) && (layout.tiled || early_tiles);
+    // With one worker per product, keep medium transforms in cache
+    // one field at a time instead of materializing every input plane.
+    const bool batch = threads > 1 || n >= (1u << 20);
+    const bool tiled = batch && n <= (U(1) << 32) && (layout.tiled || early_tiles);
     // For a large nonsquare, prepare one batch of the right operand at a
     // time. Nine primes fit in two passes with space for five temporaries.
     bool split = !square && n >= large_field_transform;

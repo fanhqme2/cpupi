@@ -282,6 +282,9 @@ Nat shifted(Nat a, size_t places, int threads) {
         return copy_limbs(a, 0, places, threads);
     return a;
 }
+struct FreeWorkBuffer {
+    void operator()(void* p) const noexcept { release_work_buffer(p); }
+};
 #include "factored.hpp"
 
 Nat drop(const Nat& a, size_t places, int threads) {
@@ -464,15 +467,10 @@ Nat quotient(Nat q, size_t shift, Nat d, size_t m, int workers) {
     if (product.period > k && q.size() <= product.period && q.size() > product.period - k) {
         // A left shift modulo B^period-1 rotates the limbs. Construct
         // the rotation directly, without allocating the unfolded value.
-        size_t split = product.period - k;
-        target.reserve(product.period);
-        target.insert(target.end(), q.begin() + split, q.end());
-        target.resize(k);
-        target.insert(target.end(), q.begin(), q.begin() + split);
-        trim(target);
+        target = rotate_limbs(q, k, product.period, workers);
         Nat{}.swap(q);
     } else {
-        target = shifted(std::move(q), k);
+        target = shifted(std::move(q), k, workers);
     }
     auto [err, high] = difference(std::move(target), std::move(product.value), product.period, workers);
     // Both normalized inputs carry B^padding, so the signed residual does
@@ -517,15 +515,12 @@ Nat invsqrt(size_t m, int workers) {
         Nat{}.swap(error);
         // x <- x + x*(1 - 10005*x*x)/2, rounded down.
         halve(dx, workers);
-        x = add(shifted(std::move(x), s - k, workers), dx, workers);
+        x = add_shifted(std::move(x), s - k, dx, workers);
         k = s;
     }
     return x;
 }
-struct FreeText {
-    void operator()(char* p) const noexcept { release_work_buffer(p); }
-};
-using DecimalText = std::unique_ptr<char[], FreeText>;
+using DecimalText = std::unique_ptr<char[], FreeWorkBuffer>;
 
 // Format eight base-10^8 limbs in most-significant-first order.
 void print_eight_limbs(char* dest, const uint32_t* src) {
@@ -641,6 +636,26 @@ unsigned default_workers() {
         return std::clamp(CPU_COUNT(&allowed), 1, 32);
     return std::clamp(std::thread::hardware_concurrency(), 1u, 32u);
 }
+// Each subtree reuses per-worker FFT and NTT scratch. Keep it on the
+// same CPU when the team fills the affinity mask. For partial teams leave
+// core selection to Linux, which knows the machine's SMT topology.
+void pin_full_team(int workers) {
+    cpu_set_t allowed;
+    if (workers <= 1 || sched_getaffinity(0, sizeof(allowed), &allowed) ||
+        CPU_COUNT(&allowed) != workers)
+        return;
+    std::vector<int> cpus;
+    for (int i = 0; i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &allowed))
+            cpus.push_back(i);
+    blocks(workers, workers, [&](size_t index) {
+        cpu_set_t target;
+        CPU_ZERO(&target);
+        CPU_SET(cpus[index], &target);
+        // Affinity is optional, including in restricted containers.
+        sched_setaffinity(0, sizeof(target), &target);
+    });
+}
 constexpr std::string_view usage =
     "Usage: pi_cpu DIGITS [--benchmark | --stdout | --output FILE] [--threads N]\n";
 enum class Output { standard, file, benchmark };
@@ -724,9 +739,15 @@ int main(int argc, char** argv) {
         const size_t available = available_memory_bytes();
         if (digits > std::numeric_limits<ptrdiff_t>::max() - 128 || digits > available)
             throw std::length_error("decimal output alone exceeds available memory");
-        if (available != SIZE_MAX && digits <= available / 16 && !std::getenv("PI_TRANSFORM_MIB"))
-            reserve_buffer_arena(std::min<size_t>(12 * digits, available / 4));
+        if (available != SIZE_MAX && digits <= available / 16 && !std::getenv("PI_TRANSFORM_MIB")) {
+            // Keep the largest transform planes reusable when memory is
+            // plentiful. The mapping is populated only on first touch.
+            size_t limit = digits <= available / 24 ? available / 3 : available / 4;
+            reserve_buffer_arena(std::min<size_t>(12 * digits, limit));
+        }
         Team team(options.threads, schedule_for_precision(digits));
+        if (digits >= 10000000)
+            pin_full_team(options.threads);
         DecimalText storage;
         std::string_view result = "3";
         if (digits) {

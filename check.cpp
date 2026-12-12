@@ -103,6 +103,48 @@ void check_short_products() {
             throw std::runtime_error("short transform differs from exact convolution");
     }
 }
+void check_series_products() {
+    using namespace ap;
+    std::mt19937 rng(41);
+    // A common operand may also appear as the first multiplier. Preserve
+    // its spectrum for the second product in all three short FFT plans.
+    for (size_t n : {256, 320, 384, 8192, 10240, 12288, 16384}) {
+        Nat a(n), b(n - 7), x, y;
+        for (auto* v : {&a, &b})
+            for (auto& d : *v)
+                d = rng() % base;
+        bool shared = shared_products(a, a, b, x, y, 1);
+        if (!shared && !std::getenv("PI_TRANSFORM_MIB"))
+            throw std::runtime_error("missing shared short transform");
+        if (shared && (x != mul(a, a) || y != mul(a, b)))
+            throw std::runtime_error("shared short transform mismatch");
+    }
+    // Carry out of the overlap can travel through a partial block, then
+    // through arbitrarily many whole blocks containing only the left input.
+    constexpr size_t block = 1 << 18;
+    Nat rotation(3 * block + 37);
+    for (auto& d : rotation)
+        d = rng() % base;
+    for (size_t shift : {0ul, 1ul, block - 1, block + 3, 3 * block}) {
+        for (size_t pad : {0ul, 32ul, block}) {
+            Nat expected(rotation);
+            expected.resize(rotation.size() + pad);
+            std::rotate(expected.begin(), expected.end() - shift, expected.end());
+            trim(expected);
+            if (rotate_limbs(rotation, shift, rotation.size() + pad, 4) != expected)
+                throw std::runtime_error("cyclic shift mismatch");
+        }
+    }
+    Nat a(3 * block + 37, base - 1);
+    for (size_t shift : {17ul, block, block + 1}) {
+        for (size_t overlap : {0ul, 1ul, 51ul, block - 1, block, block + 1}) {
+            Nat b(shift + overlap, 1);
+            auto expected = add(copy_limbs(a, 0, shift, 1), b);
+            if (add_shifted(a, shift, b, 4) != expected)
+                throw std::runtime_error("shifted carry chain mismatch");
+        }
+    }
+}
 void check_transform_variants() {
     using namespace ap;
     std::mt19937 rng(1729);
@@ -167,6 +209,7 @@ int main(int argc, char** argv) {
         ap::Team team(16);
         check_series_leaves();
         check_short_products();
+        check_series_products();
         check_transform_variants();
         if (!ap::mul({}, ap::number(1)).empty() || !ap::sub({1}, {1}).empty())
             throw std::runtime_error("zero mismatch");

@@ -411,12 +411,12 @@ inline void recover(const Complex* x, size_t n, std::span<uint32_t> output) {
 }
 // One forward transform of the shorter input can serve several disjoint
 // blocks of the longer input. Their products overlap by b.size() limbs.
-Nat product(const Nat &a, const Nat &b, size_t n) {
+Nat product(const Nat &a, const Nat &b, size_t n, const Nat* other = nullptr, Nat* second = nullptr) {
     const bool mixed = !std::has_single_bit(n);
     const auto& plan = get_plan(n % 5 == 0 ? n / 5 : mixed ? n / 3 : n);
     // Each block has eight real lanes followed by the eight imaginary lanes.
     thread_local std::vector<Complex> storage;
-    const bool square = &a == &b;
+    const bool square = !other && &a == &b;
     const size_t needed = n / 8 * (square ? 1 : 2);
     if (storage.size() < needed)
         storage.resize(needed);
@@ -435,23 +435,29 @@ Nat product(const Nat &a, const Nat &b, size_t n) {
     };
     if (!square)
         forward(y, b);
-    Nat out(a.size() + b.size());
-    const size_t block = n - b.size();
-    for (size_t start = 0; start < a.size(); start += block) {
-        auto part = std::span<const uint32_t>(a).subspan(start, std::min(block, a.size() - start));
-        forward(x, part);
-        for (size_t i = 0; i < n / 8; ++i)
-            x[i] = times(x[i], y[i]);
-        if (n % 5 == 0)
-            transform_five<true>(x, n, plan);
-        else if (mixed)
-            transform_three<true>(x, n, plan);
-        else
-            transform<true>(x, n, plan);
-        recover(x, n, std::span(out).subspan(start, part.size() + b.size()));
-        // Prefix products cannot reach the limb above start+used-1.
-    }
-    trim(out);
-    return out;
+    auto multiply = [&](const Nat& input) {
+        Nat out(input.size() + b.size());
+        const size_t block = n - b.size();
+        for (size_t start = 0; start < input.size(); start += block) {
+            auto part = std::span<const uint32_t>(input).subspan(start, std::min(block, input.size() - start));
+            forward(x, part);
+            for (size_t i = 0; i < n / 8; ++i)
+                x[i] = times(x[i], y[i]);
+            if (n % 5 == 0)
+                transform_five<true>(x, n, plan);
+            else if (mixed)
+                transform_three<true>(x, n, plan);
+            else
+                transform<true>(x, n, plan);
+            recover(x, n, std::span(out).subspan(start, part.size() + b.size()));
+            // Prefix products cannot reach the limb above start+used-1.
+        }
+        trim(out);
+        return out;
+    };
+    Nat first = multiply(a);
+    if (other)
+        *second = multiply(*other);
+    return first;
 }
 } // namespace short_fft

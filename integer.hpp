@@ -53,6 +53,10 @@ void trim(Nat& a);
 Nat number(uint64_t x);
 // Copy a suffix and prepend low zero limbs. An empty suffix represents zero.
 Nat copy_limbs(const Nat&, size_t skip, size_t zeros, int threads);
+// Rotate a zero-extended input by shift limbs modulo base^period - 1.
+Nat rotate_limbs(const Nat& a, size_t shift, size_t period, int threads);
+// Compute a * base^zeros + b in a single output pass when the operands overlap.
+Nat add_shifted(Nat a, size_t zeros, const Nat& b, int threads = 1);
 Nat add(Nat a, const Nat& b, int threads = 1);
 Nat sub(Nat a, const Nat& b, int threads = 1); // requires a >= b
 // Exact a*a*b. Identical input objects share the forward transform for a cube.

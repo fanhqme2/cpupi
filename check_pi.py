@@ -29,8 +29,13 @@ for n in (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100, 140):
 
 allowed = os.sched_getaffinity(0)
 try:
-    os.sched_setaffinity(0, sorted(allowed)[:3])
+    os.sched_setaffinity(0, sorted(allowed)[::2][:3])
     assert run(100) == REFERENCE[:102].encode() + b"\n"
+    # Exercise the large-run worker placement on a sparse mask and the
+    # factored tree beyond the first few levels. Digest from the prior release.
+    digest = b"SHA-256: a37c99d579e8a02d955dec306d201ea3d216a6f2356d03b23bda1d1cfbc644a1"
+    for args in ([], ["--threads", 2]):
+        assert run(10000003, "-b", *args).splitlines()[1] == digest
 finally:
     os.sched_setaffinity(0, allowed)
 

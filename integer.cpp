@@ -40,7 +40,7 @@ namespace {
 // Positive runs are free. Negative runs belong to a limb array or transform.
 // This lets release coalesce adjacent runs without allocating metadata.
 class BufferArena {
-    static constexpr int max_pages = (32ULL << 30) / arena_unit_bytes;
+    static constexpr int max_pages = (48ULL << 30) / arena_unit_bytes;
     std::array<int, max_pages> lengths{};
     char* data = nullptr;
     int pages = 0;
@@ -177,19 +177,23 @@ Nat overwrite_limbs(size_t size) {
 }
 // A generate bit starts a carry/borrow. Consecutive propagate bits carry it
 // across adjacent lanes. One scalar mask addition resolves the whole vector.
-template <bool subtract> Nat combine(Nat a, const Nat& b, int threads) {
+template <bool subtract>
+Nat combine(Nat a, const Nat& b, int threads, const Nat* shifted = nullptr, size_t zeros = 0) {
     if (a.size() < b.size()) {
         if constexpr (subtract)
             throw std::logic_error("negative difference");
         a.resize(b.size());
     }
+    const auto* input = shifted ? shifted->data() : a.data();
+    const auto* right = b.data() + zeros;
+    auto* dest = a.data() + zeros;
     auto range = [&](size_t begin, size_t end) {
         unsigned carry = 0;
         size_t i = begin;
         const auto radix = _mm512_set1_epi32(base);
         const auto one = _mm512_set1_epi32(1);
         for (; i + 16 <= end; i += 16) {
-            auto x = _mm512_loadu_si512(a.data() + i), y = _mm512_loadu_si512(b.data() + i);
+            auto x = _mm512_loadu_si512(input + i), y = _mm512_loadu_si512(right + i);
             auto v = subtract ? _mm512_sub_epi32(x, y) : _mm512_add_epi32(x, y);
             unsigned generate =
                 subtract ? _mm512_cmplt_epi32_mask(x, y) : _mm512_cmpge_epi32_mask(v, radix);
@@ -205,17 +209,17 @@ template <bool subtract> Nat combine(Nat a, const Nat& b, int threads) {
                 v = _mm512_mask_add_epi32(v, bits, v, one);
                 v = _mm512_mask_sub_epi32(v, bits >> 1, v, radix);
             }
-            _mm512_storeu_si512(a.data() + i, v);
+            _mm512_storeu_si512(dest + i, v);
         }
         for (; i < end; ++i) {
-            unsigned rhs = carry + b[i];
+            unsigned rhs = carry + right[i];
             if constexpr (subtract) {
-                carry = a[i] < rhs;
-                a[i] = a[i] + carry * base - rhs;
+                carry = input[i] < rhs;
+                dest[i] = input[i] + carry * base - rhs;
             } else {
-                unsigned sum = a[i] + rhs;
+                unsigned sum = input[i] + rhs;
                 carry = sum >= base;
-                a[i] = sum - carry * base;
+                dest[i] = sum - carry * base;
             }
         }
         return carry;
@@ -234,19 +238,35 @@ template <bool subtract> Nat combine(Nat a, const Nat& b, int threads) {
     };
     unsigned carry = 0;
     constexpr size_t block = 1 << 18;
-    if (threads > 1 && b.size() > block && Team::active()) {
-        size_t count = (b.size() + block - 1) / block;
+    auto finish_range = [&](size_t begin, size_t end) {
+        if (shifted) {
+            if (begin < zeros)
+                std::copy(b.begin() + begin, b.begin() + std::min(zeros, end), a.begin() + begin);
+            if (end > b.size()) {
+                size_t start = std::max(begin, b.size());
+                std::copy(input + (start - zeros), input + (end - zeros), a.data() + start);
+            }
+        }
+        size_t lo = std::max(begin, zeros), hi = std::min(end, b.size());
+        if (lo >= hi)
+            return 0u;
+        unsigned outgoing = range(lo - zeros, hi - zeros);
+        return ripple(outgoing, hi, end);
+    };
+    size_t length = shifted ? a.size() : b.size();
+    if (threads > 1 && length > block && Team::active()) {
+        size_t count = (length + block - 1) / block;
         std::vector<unsigned> carries(count);
         blocks(count, threads, [&](size_t j) {
-            carries[j] = range(j * block, std::min((j + 1) * block, b.size()));
+            carries[j] = finish_range(j * block, std::min((j + 1) * block, length));
         });
         // Each block assumed a zero incoming carry. Apply the carry from
         // its left neighbor, including propagation through an entire block.
         for (size_t j = 0; j < count; ++j)
-            carry = carries[j] | ripple(carry, j * block, std::min((j + 1) * block, b.size()));
+            carry = carries[j] | ripple(carry, j * block, std::min((j + 1) * block, length));
     } else
-        carry = range(0, b.size());
-    carry = ripple(carry, b.size(), a.size());
+        carry = finish_range(0, length);
+    carry = ripple(carry, length, a.size());
     if constexpr (subtract) {
         if (carry)
             throw std::logic_error("negative difference");
@@ -274,6 +294,40 @@ Nat copy_limbs(const Nat& a, size_t skip, size_t zeros, int threads) {
     };
     blocks((out.size() + chunk - 1) / chunk, Team::active() ? threads : 1, copy);
     return out;
+}
+Nat rotate_limbs(const Nat& a, size_t shift, size_t period, int threads) {
+    if (shift >= period || a.size() > period)
+        throw std::invalid_argument("invalid cyclic shift");
+    const size_t split = period - shift;
+    if (a.size() <= split)
+        return copy_limbs(a, 0, shift, threads);
+    // Layout is the wrapped high words, zero padding, then the low
+    // words. Each range goes directly to its final position.
+    const size_t high = a.size() - split;
+    Nat out = overwrite_limbs(period);
+    constexpr size_t chunk = 1 << 18;
+    blocks((period + chunk - 1) / chunk, Team::active() ? threads : 1, [&](size_t i) {
+        size_t begin = i * chunk, end = std::min(period, begin + chunk);
+        if (begin < high)
+            std::copy_n(a.data() + (split + begin), std::min(end, high) - begin, out.data() + begin);
+        begin = std::max(begin, high);
+        if (begin < shift && begin < end)
+            std::fill(out.begin() + begin, out.begin() + std::min(end, shift), 0);
+        begin = std::max(begin, shift);
+        if (begin < end)
+            std::copy_n(a.data() + (begin - shift), end - begin, out.data() + begin);
+    });
+    trim(out);
+    return out;
+}
+Nat add_shifted(Nat a, size_t zeros, const Nat& b, int threads) {
+    if (!zeros || a.empty())
+        return add(std::move(a), b, threads);
+    if (zeros > a.max_size() - a.size())
+        throw std::length_error("limb shift exceeds allocation limit");
+    if (zeros > b.size() || a.size() + zeros < b.size())
+        return add(copy_limbs(a, 0, zeros, threads), b, threads);
+    return combine<false>(overwrite_limbs(a.size() + zeros), b, threads, &a, zeros);
 }
 Nat add(Nat a, const Nat& b, int threads) { return combine<false>(std::move(a), b, threads); }
 Nat sub(Nat a, const Nat& b, int threads) { return combine<true>(std::move(a), b, threads); }
@@ -1387,6 +1441,22 @@ WrappedProduct wrapped_mul(const Nat& a, const Nat& b, size_t minimum, int threa
 }
 bool shared_products(const Nat& common, const Nat& a, const Nat& b, Nat& x, Nat& y, int threads,
                      size_t first_discard, size_t second_discard) {
+    // Reuse a forward FFT only if both products would already use
+    // the same short plan. Keep the common spectrum live for both.
+    if (threads == 1 && !first_discard && !second_discard &&
+        std::min({common.size(), a.size(), b.size()}) >= 48 &&
+        common.size() + std::max(a.size(), b.size()) <= 32768 &&
+        common.size() + std::min(a.size(), b.size()) >= 400) {
+        size_t n = transform_length(common.size() + a.size());
+        if (n == transform_length(common.size() + b.size())) {
+            Workspace ws;
+            if (ws.acquire(n * 4 * sizeof(double), 1)) {
+                x = short_fft::product(a, common, n, &b, &y);
+                return true;
+            }
+        }
+        return false;
+    }
     if (std::min({a.size(), b.size(), common.size()}) < 512)
         return false;
     if (threads > 1 && !Team::active()) {

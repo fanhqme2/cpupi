@@ -6,7 +6,7 @@ struct Power {
 using Factors = std::vector<Power, ap::LimbAllocator<Power>>;
 
 class SeriesFactors {
-    std::vector<uint16_t, ap::LimbAllocator<uint16_t>> smallest;
+    std::unique_ptr<uint16_t[], FreeWorkBuffer> smallest;
     const size_t precision;
     const int preparation_group;
     mutable std::atomic_flag preparing = ATOMIC_FLAG_INIT;
@@ -85,7 +85,7 @@ class SeriesFactors {
                 // Gather aligned pairs of 16-bit sieve entries. Bit one of
                 // the odd input selects the high or low entry in the pair.
                 auto pair = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), active,
-                                                        _mm512_srli_epi32(x, 2), smallest.data(), 4);
+                                                        _mm512_srli_epi32(x, 2), smallest.get(), 4);
                 auto shift = _mm512_slli_epi32(x & _mm512_set1_epi32(2), 3);
                 auto p = _mm512_srlv_epi32(pair, shift) & _mm512_set1_epi32(65535);
                 __mmask16 composite = active & _mm512_cmpneq_epi32_mask(p, _mm512_setzero_si512());
@@ -242,13 +242,15 @@ class SeriesFactors {
         return mul(x, y, threads);
     }
     // Pack small factors into machine words. For high exponents, form
-    // the product of the half powers once and square it.
+    // the product of the half powers once and square it. Keep modest
+    // exponents in the word tree to avoid a separate multiplication of
+    // a long product by a small group of leftover powers.
     static Nat expand(const Factors& factors, int threads) {
         Factors powers;
         std::vector<U, ap::LimbAllocator<U>> words;
         U word = 1;
         for (auto [p, e] : factors) {
-            if (e > 4) {
+            if (e > 64) {
                 powers.push_back({p, e / 2});
                 e %= 2;
             }
@@ -396,7 +398,9 @@ class SeriesFactors {
                 w.correction * v.correction};
     }
     static constexpr U raw_leaf_terms = 8;
-    static constexpr U factor_leaf_terms = 2048;
+    // Amortize factor expansion across a block whose balanced raw
+    // products still fit the short FFT at billion-digit precisions.
+    static constexpr U factor_leaf_terms = 4096;
 
     template <class Visit>
     static Series raw(U lo, U hi, bool need_p, bool need_q, const Visit& visit) {
@@ -411,10 +415,20 @@ class SeriesFactors {
             half = (half + raw_leaf_terms / 2) / raw_leaf_terms * raw_leaf_terms;
         U mid = lo + half;
         auto l = raw(lo, mid, true, need_q, visit), r = raw(mid, hi, need_p, true, visit);
-        auto a = shifted(mul(l.t, r.q), r.q_shift);
-        auto b = mul(l.p, r.t);
-        return {need_p ? mul(l.p, r.p) : Nat{}, need_q ? mul(l.q, r.q) : Nat{},
-                (mid - lo) % 2 ? sub(std::move(a), b) : add(std::move(a), b), true,
+        Nat a, b, p, q;
+        if (!need_q || !shared_products(r.q, l.t, l.q, a, q, 1)) {
+            a = mul(l.t, r.q);
+            if (need_q)
+                q = mul(l.q, r.q);
+        }
+        if (!need_p || !shared_products(l.p, r.t, r.p, b, p, 1)) {
+            b = mul(l.p, r.t);
+            if (need_p)
+                p = mul(l.p, r.p);
+        }
+        return {std::move(p), std::move(q),
+                (mid - lo) % 2 ? sub(shifted(std::move(a), r.q_shift), b)
+                               : add_shifted(std::move(a), r.q_shift, b), true,
                 l.q_shift + r.q_shift};
     }
     Node tree(U lo, U hi, bool need_p, int threads) const {
@@ -512,11 +526,8 @@ class SeriesFactors {
         auto first = [&](int workers) {
             bool shared = !lo && shared_products(q, l.t, l.prefix_q, a, prefix_q, workers,
                                             low > sa ? low - sa : 0, q_cut);
-            if (shared) {
-                if (sa > low)
-                    a = shifted(std::move(a), sa - low, workers);
-            } else {
-                a = high_product(l.t, q, sa, low, workers);
+            if (!shared) {
+                a = high_product(l.t, q, std::min(sa, low), low, workers);
                 if (!lo)
                     prefix_q = mul_high(l.prefix_q, q, q_cut, workers);
             }
@@ -530,14 +541,17 @@ class SeriesFactors {
             first(1);
             second(1);
         }
-        return {(mid - lo) % 2 ? sub(std::move(a), b, threads) : add(std::move(a), b, threads),
+        // mid - lo is a whole number of even-sized factor blocks.
+        size_t zeros = sa > low ? sa - low : 0;
+        return {add_shifted(std::move(a), zeros, b, threads),
                 need_p ? join(l.p, r.p) : Factors{}, lo ? join(l.q, r.q) : Factors{},
                 std::move(prefix_q), low};
     }
 
   public:
     SeriesFactors(size_t max, int threads, size_t prec, int group, std::function<void(int)> prepare)
-        : smallest(3 * max + 2), precision(prec), preparation_group(group),
+        : smallest(static_cast<uint16_t*>(acquire_work_buffer((3 * max + 2) * sizeof(uint16_t)))),
+          precision(prec), preparation_group(group),
           prepare_root(std::move(prepare)) {
         const size_t limit = 6 * max;
         std::vector<uint32_t> primes;
@@ -557,17 +571,22 @@ class SeriesFactors {
         // Index i represents 2*i+1. Only composite indices need a
         // divisor and the smallest one fits in 16 bits.
         constexpr size_t block = 1 << 17;
-        blocks((smallest.size() + block - 1) / block, threads, [&](size_t chunk) {
-            auto lo = chunk * block, hi = std::min(smallest.size(), lo + block);
-            for (auto p : primes) {
-                size_t start = U(p) * p / 2;
+        const size_t size = 3 * max + 2;
+        blocks((size + block - 1) / block, threads, [&](size_t chunk) {
+            auto lo = chunk * block, hi = std::min(size, lo + block);
+            // First-touch the sieve in parallel. Strike in descending
+            // order so the smallest divisor wins without a conditional
+            // read on every composite.
+            std::fill(smallest.get() + lo, smallest.get() + hi, uint16_t{0});
+            for (auto it = primes.rbegin(); it != primes.rend(); ++it) {
+                U p = *it;
+                size_t start = p * p / 2;
                 if (start >= hi)
-                    break;
+                    continue;
                 if (start < lo)
                     start += ((lo - start + p - 1) / p) * p;
                 for (auto i = start; i < hi; i += p)
-                    if (!smallest[i])
-                        smallest[i] = p;
+                    smallest[i] = p;
             }
         });
     }
